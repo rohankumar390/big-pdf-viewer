@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data: blob:; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Open and search PDFs with thousands of pages, right in the browser.">
+<title>Big PDF Viewer</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='3' width='20' height='26' rx='3' fill='%231f6f5c'/%3E%3Cpath d='M11 11h10M11 16h10M11 21h6' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="toolbar">
+  <button id="open" type="button">Open PDF</button>
+  <input id="file" type="file" accept=".pdf,application/pdf" hidden>
+  <form id="page-form" class="group">
+    <label for="page">Page</label>
+    <input id="page" inputmode="numeric" autocomplete="off" disabled>
+    <span id="count">/ 0</span>
+  </form>
+  <div class="group">
+    <button id="zoom-out" type="button" aria-label="Zoom out" disabled>−</button>
+    <button id="zoom-in" type="button" aria-label="Zoom in" disabled>+</button>
+    <button id="fit" type="button" disabled>Fit width</button>
+  </div>
+  <form id="find-form" class="group">
+    <input id="find" type="search" placeholder="Find a word" aria-label="Find a word" autocomplete="off" disabled>
+    <label class="check"><input id="whole" type="checkbox" disabled> Whole word</label>
+    <button id="previous" type="button" disabled>Previous</button>
+    <button id="next" type="submit" disabled>Next</button>
+  </form>
+</header>
+
+<main>
+  <section id="welcome">
+    <h1>Open a very large PDF</h1>
+    <p>Only the pages you are looking at are loaded, so even 10,000 pages stay quick.</p>
+    <button id="open-large" type="button">Choose a PDF</button>
+    <p class="quiet">or drop it here. The file stays on your computer and is never uploaded.</p>
+  </section>
+  <div id="viewer" tabindex="0" aria-label="PDF pages" hidden></div>
+  <div id="track" hidden><div id="thumb"></div><output id="bubble" hidden></output></div>
+</main>
+
+<footer id="status" role="status">Open a PDF to start</footer>
+
+<dialog id="password-dialog">
+  <form method="dialog">
+    <label for="password" id="password-label">This PDF needs a password</label>
+    <input id="password" type="password" autocomplete="off">
+    <div class="group">
+      <button value="ok">Open</button>
+      <button value="cancel" type="button" id="password-cancel">Cancel</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

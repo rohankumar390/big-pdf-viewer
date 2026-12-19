@@ -1,0 +1,154 @@
+:root {
+  --bar: #f6f7f6;
+  --ink: #1d2523;
+  --quiet: #5b6663;
+  --line: #cfd6d3;
+  --accent: #1f6f5c;
+  --desk: #dfe4e2;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--bar);
+  font: 15px/1.4 system-ui, "Segoe UI", sans-serif;
+}
+
+#toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.group { display: flex; align-items: center; gap: 6px; }
+#find-form { margin-left: auto; flex-wrap: wrap; }
+
+button, input:not([type="checkbox"]) {
+  font: inherit;
+  color: inherit;
+  height: 34px;
+  padding: 0 12px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+button { cursor: pointer; white-space: nowrap; }
+button:hover:enabled { border-color: var(--accent); }
+button:disabled, input:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#open, #open-large { background: var(--accent); border-color: var(--accent); color: #fff; }
+#page { width: 76px; text-align: right; }
+#count { color: var(--quiet); font-variant-numeric: tabular-nums; }
+#find { width: 200px; }
+.check { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+
+main { flex: 1; position: relative; min-height: 0; background: var(--desk); }
+main.dropping { outline: 3px solid var(--accent); outline-offset: -3px; }
+
+#welcome {
+  height: 100%;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+#welcome h1 { margin: 0; font-size: 30px; line-height: 1.2; }
+#welcome p { max-width: 46ch; margin: 10px 0 20px; }
+#welcome .quiet { color: var(--quiet); margin-top: 14px; }
+#open-large { height: 44px; padding: 0 22px; }
+
+#viewer {
+  position: absolute;
+  inset: 0 16px 0 0;
+  overflow: hidden;
+  touch-action: none;
+}
+#viewer:focus-visible { outline-offset: -2px; }
+
+.page {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: #fff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / .25);
+}
+.page canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.page .note { position: absolute; top: 40px; width: 100%; text-align: center; color: var(--quiet); }
+.mark { position: absolute; background: rgb(255 196 0 / .4); pointer-events: none; }
+.mark.current { background: rgb(255 106 0 / .45); outline: 2px solid #d9480f; }
+
+#track { position: absolute; inset: 0 0 0 auto; width: 16px; background: var(--bar); touch-action: none; }
+#thumb { position: absolute; left: 3px; right: 3px; height: 44px; border-radius: 5px; background: #94a09c; }
+#track:hover #thumb { background: var(--accent); }
+#bubble {
+  position: absolute;
+  right: 24px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: #fff;
+  white-space: nowrap;
+}
+
+#status {
+  min-height: 32px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+
+dialog { border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+dialog::backdrop { background: rgb(0 0 0 / .35); }
+dialog form { display: grid; gap: 12px; }
+
+@media (max-width: 700px) {
+  #toolbar { gap: 8px 12px; }
+  #find-form { margin-left: 0; }
+  #find { flex: 1; min-width: 140px; }
+}
+
+/* Invisible, selectable text over the page image (rules from PDF.js). */
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.textLayer > :not(.markedContent) {
+  --font-height: 0;
+  --scale-x: 1;
+  --rotate: 0deg;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.textLayer ::selection { background: rgb(0 100 255 / .25); }
+.textLayer[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.textLayer[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.textLayer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
