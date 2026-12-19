@@ -2,6 +2,7 @@
 // pages near the screen are drawn, and nothing is ever uploaded.
 import * as pdfjs from "./vendor/pdf.min.js";
 import { findMatches, normalizeQuery } from "./search.js";
+import { createReader, createTextLayer, deleteRecords, loadRecords, recordItems, saveRecord } from "./ocr.js";
 
 const vendor = (path) => new URL(`vendor/${path}`, import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = vendor("pdf.worker.min.js");
@@ -12,6 +13,10 @@ const MAX_PIXELS = 8_000_000;         // upper limit for one drawn page
 const CACHE_PIXELS = 25_000_000;      // drawn pixels kept in memory
 const PRELOAD_PIXELS = 4_000_000;     // do not preload neighbours of bigger pages
 const SEARCH_PARALLEL = 4;            // pages read at the same time
+const OCR_PIXELS = 5_000_000;         // size of the picture used for text recognition
+const SCAN_LETTERS = 40;              // fewer letters than this: probably a scan
+// Text recognition is heavy, so leave most of the processor to the user.
+const OCR_WORKERS = Math.max(1, Math.min(3, Math.floor((navigator.hardwareConcurrency || 4) / 4)));
 
 const $ = (id) => document.getElementById(id);
 const viewer = $("viewer"), track = $("track"), thumb = $("thumb"), bubble = $("bubble");
@@ -25,8 +30,11 @@ let sizes = new Map();                     // page -> size in points
 let views = new Map();                     // page -> its element and drawing state
 let drawing = null, drawTimer = 0, framePending = false;
 let search = null, searchId = 0, pendingMatch = null;
+let records = new Map(), recordsKey = "";  // page -> text recognized on it
+let ocrRun = null;
 
 const setStatus = (text) => { $("status").textContent = text; };
+const plural = (n, word, many = `${word}s`) => `${number(n)} ${n === 1 ? word : many}`;
 const clamp = (value, low, high) => Math.max(low, Math.min(value, high));
 
 // ------------------------------------------------------------ opening ----
@@ -69,7 +77,11 @@ async function openFile(file) {
   try {
     const opened = await task.promise;
     const first = await opened.getPage(1);
+    const key = `${opened.fingerprints[0]}:${file.size}:${opened.numPages}`;
+    const saved = await loadRecords(key).catch(() => new Map());   // e.g. private window
     if (task !== loadingTask) return;
+    recordsKey = key;
+    records = saved;
     const { width, height } = first.getViewport({ scale: 1 });
     pdf = opened;
     count = pdf.numPages;
@@ -83,7 +95,11 @@ async function openFile(file) {
     return;
   }
   document.title = `${file.name} - Big PDF Viewer`;
+  $("name").textContent = $("name").title = file.name;
   $("count").textContent = `/ ${number(count)}`;
+  $("ocr-from").value = 1;
+  $("ocr-to").value = count;
+  showOcr();
   showDocument(true);
   setStatus("Ready");
   fitWidth();
@@ -91,6 +107,10 @@ async function openFile(file) {
 }
 
 function closeFile() {
+  ocrRun?.stop();
+  ocrRun = null;
+  showPanel(false);
+  records = new Map();
   clearSearch();
   drawing?.cancel();
   drawing = null;
@@ -101,6 +121,8 @@ function closeFile() {
   views = new Map();
   viewer.replaceChildren();
   $("count").textContent = "/ 0";
+  $("name").textContent = $("zoom-level").textContent = $("ocr-status").textContent = "";
+  $("ocr-hint").hidden = true;
   $("page").value = $("find").value = "";
   document.title = "Big PDF Viewer";
   showDocument(false);
@@ -109,7 +131,8 @@ function closeFile() {
 function showDocument(open) {
   $("welcome").hidden = open;
   viewer.hidden = track.hidden = !open;
-  for (const id of ["page", "zoom-in", "zoom-out", "fit", "find", "whole", "previous", "next"]) {
+  for (const id of ["page", "page-up", "page-down", "zoom-in", "zoom-out", "fit",
+    "find", "whole", "previous", "next", "ocr-open"]) {
     $(id).disabled = !open;
   }
 }
@@ -210,6 +233,9 @@ function layout() {
   for (const [page, view] of views) if (!visible.includes(page)) view.element.hidden = true;
   for (const page of visible) drawMarks(page);
 
+  $("zoom-level").textContent = `${Math.round(zoom * 75)}%`;   // 100% = printed size
+  const scanned = views.get(topPage).scanned && !records.has(topPage);
+  $("ocr-hint").hidden = !!ocrRun || !$("ocr-panel").hidden || !(scanned || search?.blank.size);
   trimCache(visible);
   updateScrollbar(visible.length);
   if (document.activeElement !== $("page")) $("page").value = topPage + 1;
@@ -223,7 +249,7 @@ function createView(page) {
   element.innerHTML = '<div class="note"></div>';
   element.firstChild.textContent = `Loading page ${number(page + 1)}...`;
   viewer.append(element);
-  return { element, canvas: null, zoom: 0, failed: false, text: null, marksFor: 0, marks: [] };
+  return { element, canvas: null, zoom: 0, failed: false, scanned: false, text: null, layer: null, marksFor: 0, marks: [] };
 }
 
 function wantedPages() {
@@ -298,17 +324,42 @@ async function drawPage(view, job) {
   if (!view.text) {
     const content = await proxy.getTextContent();
     if (job.cancelled) return;
-    const container = document.createElement("div");
-    container.className = "textLayer";
-    const layer = new pdfjs.TextLayer({
-      textContentSource: content, container, viewport: proxy.getViewport({ scale: job.zoom }),
-    });
-    await layer.render();
-    if (job.cancelled) return;
-    canvas.after(container);
-    view.text = { items: content.items, spans: layer.textDivs };
+    view.scanned = looksScanned(content.items);
+    if (!records.has(job.page)) {
+      const container = document.createElement("div");
+      container.className = "textLayer";
+      const layer = new pdfjs.TextLayer({
+        textContentSource: content, container, viewport: proxy.getViewport({ scale: job.zoom }),
+      });
+      await layer.render();
+      if (job.cancelled) return;
+      if (!view.text) attachText(view, container, { items: content.items, spans: layer.textDivs });
+    }
+    if (records.has(job.page)) showRecord(job.page);
   }
   proxy.cleanup();
+}
+
+function looksScanned(items) {
+  let letters = 0;
+  for (const { str } of items) letters += str?.replace(/\s+/g, "").length ?? 0;
+  return letters < SCAN_LETTERS;
+}
+
+function attachText(view, container, text) {
+  view.layer?.remove();
+  view.canvas.after(container);
+  view.layer = container;
+  view.text = text;
+  view.marksFor = -1;   // marks must be placed again
+}
+
+/** Use the recognized text of a page that is already drawn. */
+function showRecord(page) {
+  const view = views.get(page);
+  if (!view?.canvas) return;
+  const { container, text } = createTextLayer(records.get(page), sizes.get(page));
+  attachText(view, container, text);
 }
 
 function trimCache(visible) {
@@ -364,7 +415,11 @@ function find(direction) {
     startSearch(query, whole);
     return;
   }
-  if (!search.current) return;
+  if (!search.current) {   // matches may have arrived later, from scanned pages
+    const pages = hitPages();
+    if (pages.length) selectMatch(pages.find((p) => p >= topPage) ?? pages[0], 0);
+    return;
+  }
   let { page, index } = search.current;
   index += direction;
   if (index < 0 || index >= search.hits.get(page)) {
@@ -382,14 +437,15 @@ function clearSearch() {
   search = pendingMatch = null;
   if (!count) return;
   setStatus("Ready");
+  $("search-bar").hidden = true;
   refresh();
 }
 
 async function startSearch(query, whole) {
   const id = searchId, document_ = pdf, start = topPage;
   const run = search = {
-    id, query, whole, label: $("find").value.trim(),
-    hits: new Map(), total: 0, done: 0, blank: 0, finished: false, current: null,
+    id, query, whole, start, label: $("find").value.trim(),
+    hits: new Map(), total: 0, done: 0, blank: new Set(), finished: false, current: null,
   };
   showSearchStatus();
   // Results are handled in page order, so the first match is the nearest one.
@@ -399,22 +455,19 @@ async function startSearch(query, whole) {
     while (id === searchId && nextToRead < count) {
       const position = nextToRead++;
       const page = (start + position) % count;
-      let found = { matches: [], hasText: false };
+      let items = [];
       try {
-        const content = await (await document_.getPage(page + 1)).getTextContent();
-        found = findMatches(content.items, query, whole);
-      } catch { /* damaged page: counted as having no text */ }
+        if (!records.has(page)) {
+          items = (await (await document_.getPage(page + 1)).getTextContent()).items;
+        }
+      } catch { /* damaged page: treated as having no text */ }
       if (id !== searchId) return;
-      results.set(position, { page, matches: found.matches.length, hasText: found.hasText });
+      results.set(position, { page, matches: countMatches(run, items), blank: looksScanned(items) });
       while (results.has(run.done)) {
         const result = results.get(run.done);
         results.delete(run.done++);
-        if (!result.hasText) run.blank++;
-        if (result.matches) {
-          run.hits.set(result.page, result.matches);
-          run.total += result.matches;
-          if (!run.current) selectMatch(result.page, 0);
-        }
+        recordResult(run, records.has(result.page) ? recognizedResult(run, result.page) : result);
+        if (run.total && !run.current) selectMatch(result.page, 0);
       }
       if (performance.now() - lastStatus > 150) {
         lastStatus = performance.now();
@@ -428,9 +481,19 @@ async function startSearch(query, whole) {
   showSearchStatus();
 }
 
+const countMatches = (run, items) => findMatches(items, run.query, run.whole).matches.length;
+const recognizedResult = (run, page) =>
+  ({ page, matches: countMatches(run, recordItems(records.get(page))), blank: false });
+
+function recordResult(run, { page, matches, blank }) {
+  run.total += matches - (run.hits.get(page) ?? 0);
+  if (matches) run.hits.set(page, matches); else run.hits.delete(page);
+  if (blank) run.blank.add(page); else run.blank.delete(page);
+  if (run.current?.page === page && run.current.index >= matches) run.current = null;
+}
+
 function showSearchStatus() {
   const { label, total, hits, done, blank, finished, current } = search;
-  const plural = (n, word, many = `${word}s`) => `${number(n)} ${n === 1 ? word : many}`;
   let text = `"${label}": ${plural(total, "time")} on ${plural(hits.size, "page")}`;
   if (!finished) {
     text = `Searching ${number(done)} / ${number(count)} pages.   ${text} so far`;
@@ -439,8 +502,10 @@ function showSearchStatus() {
     for (const [page, matches] of hits) if (page < current.page) before += matches;
     text += `   |   match ${number(before + current.index + 1)} of ${number(total)}`;
   }
-  if (blank) text += `   |   ${plural(blank, "page has", "pages have")} no searchable text`;
+  if (blank.size) text += `   |   ${plural(blank.size, "page")} may be scanned and not searched`;
   setStatus(text);
+  $("search-bar").hidden = finished;
+  $("search-bar").firstElementChild.style.width = `${done / count * 100}%`;
 }
 
 function selectMatch(page, index) {
@@ -511,7 +576,174 @@ function createMarks(view) {
   return marks;
 }
 
+// ------------------------------------------------------ scanned pages ----
+function pagesToRead() {
+  const scope = new FormData($("ocr-form")).get("scope");
+  if (scope === "page") return [topPage];
+  let first = 0, last = count - 1;
+  if (scope === "range") {
+    first = parseInt($("ocr-from").value.replace(/,/g, ""), 10) - 1;
+    last = parseInt($("ocr-to").value.replace(/,/g, ""), 10) - 1;
+    if (!(first >= 0 && first <= last && last < count)) return null;
+  }
+  // Begin at the page on screen, then continue with the earlier ones.
+  const begin = topPage >= first && topPage <= last ? topPage : first;
+  const size = last - first + 1;
+  return Array.from({ length: size }, (_, i) => first + (begin - first + i) % size);
+}
+
+async function startOcr() {
+  if (!count || ocrRun) return;
+  const pages = pagesToRead();
+  if (!pages) {
+    $("ocr-status").textContent = `Enter pages between 1 and ${number(count)}, the smaller one first.`;
+    return;
+  }
+  const run = ocrRun = {
+    document: pdf, key: recordsKey, langs: $("ocr-language").value,
+    pages, next: 0, done: 0, read: 0, kept: 0, failed: 0,
+    started: 0, saveFailed: false, stopped: false, readers: [],
+  };
+  const stop = new Promise((resolve) => { run.stop = () => { run.stopped = true; resolve(); }; });
+  showOcr("Getting the text reader ready...");
+  let problem = "";
+  const lane = async () => {
+    const reader = await createReader(run.langs);
+    run.readers.push(reader);
+    if (run.stopped) return reader.stop();
+    run.started ||= performance.now();
+    while (!run.stopped && run.next < run.pages.length) {
+      const page = run.pages[run.next++];
+      try {
+        await readPage(run, reader, page);
+      } catch (error) {
+        if (run.stopped) return;
+        console.warn(`Page ${page + 1}:`, error);
+        run.failed++;
+      }
+      if (run.stopped) return;
+      run.done++;
+      showOcr(progressText(run));
+    }
+  };
+  const lanes = Array.from({ length: Math.min(OCR_WORKERS, pages.length) }, lane);
+  try {
+    await Promise.race([stop, Promise.all(lanes)]);
+  } catch (error) {
+    console.warn(error);
+    problem = "The text reader could not start. Check the internet connection and try again. ";
+  }
+  for (const other of lanes) other.catch(() => {});
+  run.stopped = true;
+  for (const reader of run.readers) reader.stop();
+  if (ocrRun !== run) return;   // the file was closed
+  ocrRun = null;
+  const summary = [`${plural(run.read, "page")} read`];
+  if (run.kept) summary.push(`${number(run.kept)} already had text`);
+  if (run.failed) summary.push(`${number(run.failed)} could not be read`);
+  if (run.done < pages.length) summary.push(`${number(pages.length - run.done)} left`);
+  showOcr(`${problem}${summary.join(", ")}.${run.saveFailed
+    ? " The text could not be saved, so it will be lost when this tab closes." : ""}`);
+  refresh();
+}
+
+async function readPage(run, reader, page) {
+  if (records.get(page)?.langs === run.langs) { run.kept++; return; }
+  const proxy = await run.document.getPage(page + 1);
+  const { items } = await proxy.getTextContent();
+  if (!looksScanned(items)) { run.kept++; return; }   // real text is better than a guess
+  const points = proxy.getViewport({ scale: 1 });
+  const viewport = proxy.getViewport({ scale: Math.sqrt(OCR_PIXELS / (points.width * points.height)) });
+  const canvas = document.createElement("canvas");
+  const width = canvas.width = Math.round(viewport.width);
+  const height = canvas.height = Math.round(viewport.height);
+  // "print" keeps drawing while the tab is in the background.
+  await proxy.render({ canvas, viewport, intent: "print" }).promise;
+  const image = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+  canvas.width = 0;
+  proxy.cleanup();
+  if (run.stopped) return;
+  const record = await reader.read(image, width, height);
+  if (run.stopped) return;
+  records.set(page, record);
+  sizes.set(page, { w: points.width, h: points.height });
+  run.read++;
+  saveRecord(run.key, page, record).catch(() => { run.saveFailed = true; });
+  showRecord(page);
+  if (search && (page - search.start + count) % count < search.done) {
+    recordResult(search, recognizedResult(search, page));
+    showSearchStatus();
+  }
+  refresh();
+}
+
+function progressText(run) {
+  const left = run.pages.length - run.done;
+  let text = `${number(run.done)} of ${plural(run.pages.length, "page")} done`;
+  if (run.read >= 3 && left) {
+    const minutes = (performance.now() - run.started) / run.done * left / 60000;
+    text += minutes < 1 ? ", less than a minute left"
+      : minutes < 90 ? `, about ${Math.ceil(minutes)} min left`
+        : `, about ${Math.round(minutes / 60)} hours left`;
+  }
+  return text;
+}
+
+/** Update the panel and its button. */
+function showOcr(message) {
+  if (message !== undefined) $("ocr-status").textContent = message;
+  const share = ocrRun ? Math.floor(ocrRun.done / ocrRun.pages.length * 100) : 0;
+  $("ocr-options").disabled = $("ocr-delete").disabled = !!ocrRun;
+  $("ocr-start").hidden = !!ocrRun;
+  $("ocr-stop").hidden = $("ocr-bar").hidden = !ocrRun;
+  $("ocr-bar").firstElementChild.style.width = `${share}%`;
+  $("ocr-bar").ariaValueNow = share;
+  $("ocr-open").textContent = ocrRun ? `Reading ${share}%` : "Scanned pages";
+  $("ocr-saved").hidden = !records.size;
+  $("ocr-saved-count").textContent = `Text of ${plural(records.size, "page")}`;
+}
+
+function showPanel(open) {
+  $("ocr-panel").hidden = !open;
+  $("ocr-open").ariaExpanded = String(open);
+  refresh();
+}
+
+async function deleteSavedText() {
+  if (!confirm("Delete the text read from this document's scanned pages?")) return;
+  try {
+    await deleteRecords(recordsKey);
+  } catch {
+    showOcr("The saved text could not be deleted.");
+    return;
+  }
+  for (const page of records.keys()) {   // draw these pages again without it
+    views.get(page)?.element.remove();
+    views.delete(page);
+  }
+  records = new Map();
+  clearSearch();
+  showOcr("Saved text deleted.");
+  refresh();
+}
+
 // ----------------------------------------------------------- controls ----
+$("ocr-open").onclick = () => showPanel($("ocr-panel").hidden);
+$("ocr-close").onclick = () => { showPanel(false); $("ocr-open").focus(); };
+$("ocr-hint").onclick = () => {
+  showPanel(true);
+  if (search?.blank.size) $("ocr-form").elements.scope.value = "all";
+};
+$("ocr-form").onsubmit = (event) => { event.preventDefault(); startOcr(); };
+$("ocr-stop").onclick = () => ocrRun?.stop();
+$("ocr-delete").onclick = deleteSavedText;
+for (const id of ["ocr-from", "ocr-to"]) {
+  $(id).onfocus = () => { $("ocr-form").elements.scope.value = "range"; };
+}
+addEventListener("beforeunload", (event) => { if (ocrRun) event.preventDefault(); });
+
+$("page-up").onclick = () => goTo(offset > 1 ? topPage : topPage - 1);
+$("page-down").onclick = () => goTo(topPage + 1);
 const chooseFile = () => $("file").click();
 $("open").onclick = $("open-large").onclick = chooseFile;
 $("file").onchange = () => { openFile($("file").files[0]); $("file").value = ""; };
@@ -563,6 +795,10 @@ viewer.addEventListener("keydown", (event) => {
 });
 
 addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("ocr-panel").contains(document.activeElement)) {
+    $("ocr-close").click();
+    return;
+  }
   if (event.key === "Escape" && search && !$("password-dialog").open) { clearSearch(); return; }
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
   const key = event.key.toLowerCase();

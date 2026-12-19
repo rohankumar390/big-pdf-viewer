@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data: blob:; img-src data: blob:; base-uri 'none'; form-action 'none'">
-<meta name="description" content="Open and search PDFs with thousands of pages, right in the browser.">
+<meta name="description" content="Open and search PDFs with thousands of pages, including scanned ones, right in the browser.">
 <title>Big PDF Viewer</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='3' width='20' height='26' rx='3' fill='%231f6f5c'/%3E%3Cpath d='M11 11h10M11 16h10M11 21h6' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
@@ -12,46 +12,103 @@
 </head>
 <body>
 <header id="toolbar">
-  <button id="open" type="button">Open PDF</button>
-  <input id="file" type="file" accept=".pdf,application/pdf" hidden>
-  <form id="page-form" class="group">
-    <label for="page">Page</label>
-    <input id="page" inputmode="numeric" autocomplete="off" disabled>
-    <span id="count">/ 0</span>
-  </form>
-  <div class="group">
-    <button id="zoom-out" type="button" aria-label="Zoom out" disabled>−</button>
-    <button id="zoom-in" type="button" aria-label="Zoom in" disabled>+</button>
-    <button id="fit" type="button" disabled>Fit width</button>
+  <div class="file">
+    <button id="open" class="primary" type="button">Open PDF</button>
+    <span id="name"></span>
+    <input id="file" type="file" accept=".pdf,application/pdf" hidden>
   </div>
-  <form id="find-form" class="group">
-    <input id="find" type="search" placeholder="Find a word" aria-label="Find a word" autocomplete="off" disabled>
-    <label class="check"><input id="whole" type="checkbox" disabled> Whole word</label>
-    <button id="previous" type="button" disabled>Previous</button>
-    <button id="next" type="submit" disabled>Next</button>
-  </form>
+
+  <div class="document-tools">
+    <form id="page-form" class="joined">
+      <button id="page-up" type="button" aria-label="Previous page" title="Previous page" disabled><svg viewBox="0 0 20 20"><path d="M5 12l5-5 5 5"/></svg></button>
+      <input id="page" inputmode="numeric" autocomplete="off" aria-label="Page number" title="Go to page (Ctrl+G)" disabled>
+      <span id="count">/ 0</span>
+      <button id="page-down" type="button" aria-label="Next page" title="Next page" disabled><svg viewBox="0 0 20 20"><path d="M5 8l5 5 5-5"/></svg></button>
+    </form>
+    <div class="joined">
+      <button id="zoom-out" type="button" aria-label="Zoom out" title="Zoom out" disabled><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
+      <button id="fit" type="button" title="Fit page width" disabled>Fit width</button>
+      <button id="zoom-in" type="button" aria-label="Zoom in" title="Zoom in" disabled><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
+    </div>
+  </div>
+
+  <div class="text-tools">
+    <form id="find-form" class="joined">
+      <input id="find" type="search" placeholder="Find and count a word" aria-label="Find and count a word" autocomplete="off" disabled>
+      <label id="whole-label" title="Do not count the word inside longer words"><input id="whole" type="checkbox" disabled>Whole word</label>
+      <button id="previous" type="button" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled><svg viewBox="0 0 20 20"><path d="M5 12l5-5 5 5"/></svg></button>
+      <button id="next" type="submit" aria-label="Next match" title="Next match (Enter)" disabled><svg viewBox="0 0 20 20"><path d="M5 8l5 5 5-5"/></svg></button>
+    </form>
+    <button id="ocr-open" type="button" aria-expanded="false" aria-controls="ocr-panel" disabled>Scanned pages</button>
+  </div>
 </header>
 
 <main>
   <section id="welcome">
-    <h1>Open a very large PDF</h1>
-    <p>Only the pages you are looking at are loaded, so even 10,000 pages stay quick.</p>
-    <button id="open-large" type="button">Choose a PDF</button>
-    <p class="quiet">or drop it here. The file stays on your computer and is never uploaded.</p>
+    <div class="stack" aria-hidden="true"><i></i><i></i><i></i><i></i><b></b><b></b><b class="hit"></b><b></b><b></b></div>
+    <div>
+      <h1>Open a very large PDF</h1>
+      <p>Pages are drawn only when you reach them, so even 10,000 pages open in seconds.</p>
+      <button id="open-large" class="primary" type="button">Choose a PDF</button>
+      <span class="quiet">or drop it here</span>
+      <ul>
+        <li>Count a word across every page with <kbd>Ctrl</kbd> <kbd>F</kbd></li>
+        <li>Search scanned pages too, in English and Hindi</li>
+        <li>The file stays on this computer and is never uploaded</li>
+      </ul>
+    </div>
   </section>
+
   <div id="viewer" tabindex="0" aria-label="PDF pages" hidden></div>
   <div id="track" hidden><div id="thumb"></div><output id="bubble" hidden></output></div>
+
+  <aside id="ocr-panel" aria-labelledby="ocr-title" hidden>
+    <header>
+      <h2 id="ocr-title">Scanned pages</h2>
+      <button id="ocr-close" type="button" aria-label="Close" title="Close"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
+    </header>
+    <p>A scanned page is a picture, so its words cannot be searched until they are read. This is done on your computer.</p>
+    <form id="ocr-form">
+      <fieldset id="ocr-options">
+        <label for="ocr-language">Language in the document</label>
+        <select id="ocr-language">
+          <option value="eng">English</option>
+          <option value="hin">Hindi</option>
+          <option value="eng+hin">English and Hindi (slower)</option>
+        </select>
+        <span class="label">Pages to read</span>
+        <label class="choice"><input type="radio" name="scope" value="page" checked> This page</label>
+        <label class="choice"><input type="radio" name="scope" value="range"> From
+          <input id="ocr-from" inputmode="numeric" aria-label="First page"> to
+          <input id="ocr-to" inputmode="numeric" aria-label="Last page"></label>
+        <label class="choice"><input type="radio" name="scope" value="all"> All scanned pages</label>
+      </fieldset>
+      <button id="ocr-start" class="primary" type="submit">Read pages</button>
+      <button id="ocr-stop" type="button" hidden>Stop</button>
+    </form>
+    <div id="ocr-bar" role="progressbar" aria-label="Pages read" hidden><i></i></div>
+    <p id="ocr-status" role="status"></p>
+    <div id="ocr-saved" hidden>
+      <p><span id="ocr-saved-count"></span> saved in this browser. You can stop and continue later.</p>
+      <button id="ocr-delete" type="button">Delete saved text</button>
+    </div>
+  </aside>
 </main>
 
-<footer id="status" role="status">Open a PDF to start</footer>
+<footer>
+  <div id="search-bar" hidden><i></i></div>
+  <span id="status" role="status">Open a PDF to start</span>
+  <button id="ocr-hint" type="button" hidden>Read scanned pages</button>
+  <span id="zoom-level"></span>
+</footer>
 
 <dialog id="password-dialog">
   <form method="dialog">
     <label for="password" id="password-label">This PDF needs a password</label>
     <input id="password" type="password" autocomplete="off">
-    <div class="group">
-      <button value="ok">Open</button>
+    <div class="actions">
       <button value="cancel" type="button" id="password-cancel">Cancel</button>
+      <button class="primary" value="ok">Open</button>
     </div>
   </form>
 </dialog>
